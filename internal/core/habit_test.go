@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestIsDue_DailyInterval1(t *testing.T) {
@@ -11,8 +13,8 @@ func TestIsDue_DailyInterval1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("не ожидали ошибку при создании привычки: %v", err)
 	}
-
-	due, err := habit.IsDue(time.Now())
+	now := habit.StartDate
+	due, err := habit.IsDue(now)
 	if err != nil {
 		t.Fatalf("не ожидали ошибку в IsDue: %v", err)
 	}
@@ -28,7 +30,7 @@ func TestIsDue_DailyInterval2(t *testing.T) {
 		t.Fatalf("не ожидали ошибку при создании привычки: %v", err)
 	}
 
-	today := time.Now()
+	today := habit.StartDate
 	tomorrow := today.AddDate(0, 0, 1)
 	dayAfterTomorrow := today.AddDate(0, 0, 2)
 
@@ -145,14 +147,49 @@ func TestNewHabit(t *testing.T) {
 		if habit.RRule != rrule {
 			t.Errorf("RRule: ожидали %q, получили %q", rrule, habit.RRule)
 		}
-		if habit.IsArchived {
-			t.Errorf("новая привычка не должна быть архивной (IsArchived == false)")
+		if habit.ArchivedAt != nil || habit.IsArchived() {
+			t.Errorf("новая привычка не должна быть архивной (ArchivedAt == nil)")
 		}
 		if habit.UUID == "" {
 			t.Errorf("UUID должен быть сгенерирован и не быть пустым")
 		}
+		if _, err := uuid.Parse(habit.UUID); err != nil {
+			t.Errorf("UUID %q должен быть валидным UUID: %v", habit.UUID, err)
+		}
+		secondHabit, err := NewHabit(title, rrule)
+		if err != nil {
+			t.Fatalf("не ожидали ошибку при создании второй привычки: %v", err)
+		}
+		if habit.UUID == secondHabit.UUID {
+			t.Errorf("две привычки не должны получать одинаковый UUID: %q", habit.UUID)
+		}
 		if habit.StartDate.IsZero() {
 			t.Errorf("StartDate должна быть заполнена (не нулевое время)")
+		}
+		if habit.StartDate.Location() != time.UTC || habit.CreatedAt.Location() != time.UTC || habit.UpdatedAt.Location() != time.UTC {
+			t.Errorf("метки времени привычки должны храниться в UTC")
+		}
+	})
+
+	t.Run("пробелы по краям Title обрезаются", func(t *testing.T) {
+		habit, err := NewHabit("  Зарядка  ", "FREQ=DAILY")
+		if err != nil {
+			t.Fatalf("не ожидали ошибку: %v", err)
+		}
+		if habit.Title != "Зарядка" {
+			t.Errorf("Title: ожидали %q, получили %q", "Зарядка", habit.Title)
+		}
+	})
+
+	t.Run("пустой или пробельный Title возвращает ошибку", func(t *testing.T) {
+		for _, title := range []string{"", "   ", "\t\n"} {
+			habit, err := NewHabit(title, "FREQ=DAILY")
+			if err == nil {
+				t.Errorf("для Title=%q ожидали ошибку, но получили nil", title)
+			}
+			if habit != nil {
+				t.Errorf("для Title=%q при ошибке ожидали nil вместо %+v", title, habit)
+			}
 		}
 	})
 
@@ -166,6 +203,129 @@ func TestNewHabit(t *testing.T) {
 		}
 		if habit != nil {
 			t.Errorf("при ошибке конструктор должен возвращать nil вместо %+v", habit)
+		}
+	})
+
+	t.Run("нулевой или отрицательный INTERVAL не позволяет создать привычку", func(t *testing.T) {
+		// Проверяем, что новая проверка interval <= 0 в parseRRule защищает и NewHabit:
+		// при INTERVAL=0 (или < 0) привычка не должна создаваться, иначе в IsDue возникнет
+		// деление на ноль (% rule.Interval).
+		for _, rrule := range []string{"FREQ=DAILY;INTERVAL=0", "FREQ=DAILY;INTERVAL=-1"} {
+			habit, err := NewHabit("Некорректный интервал", rrule)
+			if err == nil {
+				t.Errorf("для %q ожидали ошибку, но получили nil", rrule)
+			}
+			if habit != nil {
+				t.Errorf("для %q при ошибке ожидали nil вместо %+v", rrule, habit)
+			}
+		}
+	})
+}
+
+func TestHabitArchive(t *testing.T) {
+	past := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("Archive переводит привычку в архив, задаёт ArchivedAt и обновляет UpdatedAt", func(t *testing.T) {
+		habit, err := NewHabit("Чтение", "FREQ=DAILY")
+		if err != nil {
+			t.Fatalf("не ожидали ошибку создания привычки: %v", err)
+		}
+		habit.UpdatedAt = past
+
+		before := time.Now().UTC()
+		habit.Archive()
+		after := time.Now().UTC()
+
+		if habit.ArchivedAt == nil || !habit.IsArchived() {
+			t.Fatalf("ожидали ненулевой ArchivedAt и IsArchived() == true после Archive()")
+		}
+		if habit.ArchivedAt.Location() != time.UTC || habit.UpdatedAt.Location() != time.UTC {
+			t.Errorf("ArchivedAt и UpdatedAt должны храниться в UTC, получили %v и %v", habit.ArchivedAt.Location(), habit.UpdatedAt.Location())
+		}
+		if habit.ArchivedAt.Before(before) || habit.ArchivedAt.After(after) {
+			t.Errorf("ArchivedAt (%v) должен быть в пределах [%v, %v]", *habit.ArchivedAt, before, after)
+		}
+		if !habit.UpdatedAt.Equal(*habit.ArchivedAt) {
+			t.Errorf("при архивации UpdatedAt (%v) должен совпадать с ArchivedAt (%v)", habit.UpdatedAt, *habit.ArchivedAt)
+		}
+
+		due, err := habit.IsDue(habit.StartDate)
+		if err != nil {
+			t.Fatalf("не ожидали ошибку IsDue: %v", err)
+		}
+		if due {
+			t.Errorf("архивная привычка не должна быть активна в IsDue")
+		}
+	})
+
+	t.Run("повторный Archive идемпотентен и не меняет ArchivedAt и UpdatedAt", func(t *testing.T) {
+		habit, err := NewHabit("Чтение", "FREQ=DAILY")
+		if err != nil {
+			t.Fatalf("не ожидали ошибку создания привычки: %v", err)
+		}
+		habit.Archive()
+		archivedAt := past
+		habit.ArchivedAt = &archivedAt
+		habit.UpdatedAt = past
+
+		habit.Archive()
+
+		if habit.ArchivedAt == nil || !habit.IsArchived() {
+			t.Fatalf("ожидали IsArchived() == true")
+		}
+		if !habit.ArchivedAt.Equal(past) {
+			t.Errorf("повторный Archive() не должен менять ArchivedAt: ожидали %v, получили %v", past, *habit.ArchivedAt)
+		}
+		if !habit.UpdatedAt.Equal(past) {
+			t.Errorf("повторный Archive() не должен менять UpdatedAt: ожидали %v, получили %v", past, habit.UpdatedAt)
+		}
+	})
+
+	t.Run("Unarchive возвращает привычку из архива, сбрасывает ArchivedAt в nil и обновляет UpdatedAt", func(t *testing.T) {
+		habit, err := NewHabit("Чтение", "FREQ=DAILY")
+		if err != nil {
+			t.Fatalf("не ожидали ошибку создания привычки: %v", err)
+		}
+		habit.Archive()
+		habit.UpdatedAt = past
+
+		before := time.Now().UTC()
+		habit.Unarchive()
+		after := time.Now().UTC()
+
+		if habit.ArchivedAt != nil || habit.IsArchived() {
+			t.Fatalf("ожидали ArchivedAt == nil и IsArchived() == false после Unarchive()")
+		}
+		if habit.UpdatedAt.Location() != time.UTC {
+			t.Errorf("UpdatedAt должен храниться в UTC, получили %v", habit.UpdatedAt.Location())
+		}
+		if habit.UpdatedAt.Before(before) || habit.UpdatedAt.After(after) {
+			t.Errorf("UpdatedAt (%v) должен обновиться в пределах [%v, %v]", habit.UpdatedAt, before, after)
+		}
+
+		due, err := habit.IsDue(habit.StartDate)
+		if err != nil {
+			t.Fatalf("не ожидали ошибку IsDue: %v", err)
+		}
+		if !due {
+			t.Errorf("разархивированная привычка снова должна быть активна в IsDue")
+		}
+	})
+
+	t.Run("Unarchive на активной привычке идемпотентен и не меняет UpdatedAt", func(t *testing.T) {
+		habit, err := NewHabit("Чтение", "FREQ=DAILY")
+		if err != nil {
+			t.Fatalf("не ожидали ошибку создания привычки: %v", err)
+		}
+		habit.UpdatedAt = past
+
+		habit.Unarchive()
+
+		if habit.ArchivedAt != nil || habit.IsArchived() {
+			t.Errorf("ожидали ArchivedAt == nil и IsArchived() == false")
+		}
+		if !habit.UpdatedAt.Equal(past) {
+			t.Errorf("Unarchive() на активной привычке не должен менять UpdatedAt: ожидали %v, получили %v", past, habit.UpdatedAt)
 		}
 	})
 }
@@ -215,16 +375,27 @@ func TestIsDue_EdgeCases(t *testing.T) {
 			wantErr:    false,
 		},
 		{
-			name:       "WEEKLY без указания BYDAY возвращает false",
+			// По стандарту RFC 5545, если BYDAY не задан, день недели берётся из StartDate (среда).
+			// Через 7 дней снова среда -> должно быть true.
+			name:       "WEEKLY без BYDAY активен в день недели StartDate",
 			rrule:      "FREQ=WEEKLY",
 			isArchived: false,
-			targetDate: startDate,
+			targetDate: startDate.AddDate(0, 0, 7),
+			wantDue:    true,
+			wantErr:    false,
+		},
+		{
+			// StartDate — среда, проверяем четверг без BYDAY -> должно быть false.
+			name:       "WEEKLY без BYDAY не активен в другой день недели",
+			rrule:      "FREQ=WEEKLY",
+			isArchived: false,
+			targetDate: startDate.AddDate(0, 0, 1),
 			wantDue:    false,
 			wantErr:    false,
 		},
 		{
-			name:       "неподдерживаемая частота (MONTHLY) возвращает ошибку",
-			rrule:      "FREQ=MONTHLY;INTERVAL=1",
+			name:       "неподдерживаемая частота (HOURLY) возвращает ошибку",
+			rrule:      "FREQ=HOURLY;INTERVAL=1",
 			isArchived: false,
 			targetDate: startDate,
 			wantDue:    false,
@@ -244,10 +415,13 @@ func TestIsDue_EdgeCases(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			habit := Habit{
-				Title:      "Тестовая привычка",
-				RRule:      tc.rrule,
-				StartDate:  startDate,
-				IsArchived: tc.isArchived,
+				Title:     "Тестовая привычка",
+				RRule:     tc.rrule,
+				StartDate: startDate,
+			}
+			if tc.isArchived {
+				archivedAt := startDate
+				habit.ArchivedAt = &archivedAt
 			}
 
 			gotDue, err := habit.IsDue(tc.targetDate)
@@ -309,11 +483,42 @@ func TestParseRRule(t *testing.T) {
 		}
 	})
 
+	t.Run("UNTIL в формате только даты и дедупликация BYDAY", func(t *testing.T) {
+		rule, err := parseRRule("FREQ=WEEKLY;UNTIL=20301231;BYDAY=MO,MO,FR")
+		if err != nil {
+			t.Fatalf("не ожидали ошибку парсинга, получили: %v", err)
+		}
+		expectedUntil := time.Date(2030, 12, 31, 0, 0, 0, 0, time.UTC)
+		if !rule.until.Equal(expectedUntil) {
+			t.Errorf("until: ожидали %v, получили %v", expectedUntil, rule.until)
+		}
+		expectedDays := []string{"MO", "FR"}
+		if !slices.Equal(rule.byDays, expectedDays) {
+			t.Errorf("byDays: ожидали %v, получили %v", expectedDays, rule.byDays)
+		}
+	})
+
 	// Табличная проверка всех вариантов ошибочного ввода для parseRRule.
 	invalidCases := []struct {
 		name  string
 		rrule string
 	}{
+		{
+			name:  "пустая строка",
+			rrule: "",
+		},
+		{
+			name:  "отсутствует FREQ",
+			rrule: "INTERVAL=2",
+		},
+		{
+			name:  "неподдерживаемый FREQ (HOURLY)",
+			rrule: "FREQ=HOURLY",
+		},
+		{
+			name:  "неподдерживаемый FREQ (MINUTELY)",
+			rrule: "FREQ=MINUTELY",
+		},
 		{
 			name:  "часть без знака равно",
 			rrule: "FREQ",
@@ -321,6 +526,17 @@ func TestParseRRule(t *testing.T) {
 		{
 			name:  "нечисловой INTERVAL",
 			rrule: "FREQ=DAILY;INTERVAL=abc",
+		},
+		{
+			// Граничное значение: 0 не является допустимым интервалом (interval <= 0).
+			// Без этой проверки формула с остатком от деления % rule.Interval в IsDue вызвала бы panic.
+			name:  "нулевой INTERVAL",
+			rrule: "FREQ=DAILY;INTERVAL=0",
+		},
+		{
+			// Отрицательный интервал тоже не имеет смысла для расписания и должен отклоняться.
+			name:  "отрицательный INTERVAL",
+			rrule: "FREQ=DAILY;INTERVAL=-1",
 		},
 		{
 			name:  "неверный формат даты UNTIL",
@@ -331,8 +547,46 @@ func TestParseRRule(t *testing.T) {
 			rrule: "FREQ=DAILY;COUNT=много",
 		},
 		{
+			name:  "нулевой COUNT",
+			rrule: "FREQ=DAILY;COUNT=0",
+		},
+		{
+			name:  "отрицательный COUNT",
+			rrule: "FREQ=DAILY;COUNT=-2",
+		},
+		{
 			name:  "неизвестный ключ",
 			rrule: "FREQ=DAILY;UNKNOWN=1",
+		},
+		{
+			// Пустой BYDAY= недопустим (иначе strings.Split вернул бы слайс с пустой строкой).
+			name:  "пустой BYDAY",
+			rrule: "FREQ=WEEKLY;BYDAY=",
+		},
+		{
+			// Пустой элемент внутри списка дней (лишняя запятая).
+			name:  "пустой элемент в BYDAY",
+			rrule: "FREQ=WEEKLY;BYDAY=MO,,FR",
+		},
+		{
+			name:  "неизвестный код дня в BYDAY",
+			rrule: "FREQ=WEEKLY;BYDAY=MO,XX",
+		},
+		{
+			name:  "полное название дня в BYDAY вместо кода",
+			rrule: "FREQ=WEEKLY;BYDAY=Monday",
+		},
+		{
+			name:  "BYDAY с FREQ=DAILY не поддерживается",
+			rrule: "FREQ=DAILY;BYDAY=MO",
+		},
+		{
+			name:  "BYDAY с FREQ=MONTHLY не поддерживается",
+			rrule: "FREQ=MONTHLY;BYDAY=MO",
+		},
+		{
+			name:  "BYDAY с FREQ=YEARLY не поддерживается",
+			rrule: "FREQ=YEARLY;BYDAY=MO",
 		},
 	}
 
@@ -341,6 +595,10 @@ func TestParseRRule(t *testing.T) {
 			rule, err := parseRRule(tc.rrule)
 			if err == nil {
 				t.Errorf("для %q ожидали ошибку, но получили nil (rule=%+v)", tc.rrule, rule)
+			}
+			// При возврате ошибки указатель на правило должен быть nil.
+			if rule != nil {
+				t.Errorf("для %q при ошибке ожидали rule == nil, получили %+v", tc.rrule, rule)
 			}
 		})
 	}
@@ -384,6 +642,394 @@ func TestHabitDate_Boundaries(t *testing.T) {
 			// Всегда сравниваем time.Time через .Equal(), а не через ==.
 			if !got.Equal(tc.want) {
 				t.Errorf("HabitDate(%v, %d) = %v, ожидали %v", tc.input, tc.dayStartHour, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestIsDue_WeeklyInterval проверяет еженедельные привычки с INTERVAL > 1
+// как без BYDAY (день берётся из StartDate), так и с BYDAY на переходе недель.
+func TestIsDue_WeeklyInterval(t *testing.T) {
+	// StartDate: 25 ноября 2026 (среда).
+	// Календарная неделя старта (Пн-Вс): 23–29 ноября 2026 (неделя 0).
+	// Следующая неделя: 30 ноября – 6 декабря 2026 (неделя 1, пропускается при INTERVAL=2).
+	// Через одну неделю: 7–13 декабря 2026 (неделя 2, снова активна).
+	startDate := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		rrule      string
+		targetDate time.Time
+		wantDue    bool
+	}{
+		{
+			name:       "без BYDAY раз в 2 недели: неделя 0 среда (старт) -> true",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2",
+			targetDate: time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "без BYDAY раз в 2 недели: неделя 0 четверг -> false",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2",
+			targetDate: time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "без BYDAY раз в 2 недели: неделя 1 среда (пропуск) -> false",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2",
+			targetDate: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "без BYDAY раз в 2 недели: неделя 2 среда -> true",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2",
+			targetDate: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			// Старт в среду, проверяем пятницу той же недели -> true.
+			name:       "с BYDAY=MO,FR раз в 2 недели: неделя 0 пятница -> true",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR",
+			targetDate: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			// Важный граничный случай: понедельник 30 ноября всего через 5 дней после старта,
+			// но календарно это уже неделя 1 (которая при INTERVAL=2 пропускается) -> false.
+			name:       "с BYDAY=MO,FR раз в 2 недели: неделя 1 понедельник -> false",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR",
+			targetDate: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "с BYDAY=MO,FR раз в 2 недели: неделя 1 пятница -> false",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR",
+			targetDate: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "с BYDAY=MO,FR раз в 2 недели: неделя 2 понедельник -> true",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR",
+			targetDate: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "с BYDAY=MO,FR раз в 2 недели: неделя 2 пятница -> true",
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR",
+			targetDate: time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			habit := Habit{
+				Title:     "Раз в две недели",
+				RRule:     tc.rrule,
+				StartDate: startDate,
+			}
+
+			gotDue, err := habit.IsDue(tc.targetDate)
+			if err != nil {
+				t.Fatalf("не ожидали ошибку IsDue: %v", err)
+			}
+			if gotDue != tc.wantDue {
+				t.Errorf("IsDue(%s) = %v, ожидали %v", tc.targetDate.Format("2006-01-02"), gotDue, tc.wantDue)
+			}
+		})
+	}
+}
+
+func TestIsDue_UntilAndCount(t *testing.T) {
+	// StartDate: 25 ноября 2026 (среда).
+	wedStart := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	// StartDate: 29 ноября 2026 (воскресенье).
+	sunStart := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		startDate  time.Time
+		rrule      string
+		targetDate time.Time
+		wantDue    bool
+	}{
+		{
+			name:       "DAILY с UNTIL: день окончания включительно -> true",
+			startDate:  wedStart,
+			rrule:      "FREQ=DAILY;UNTIL=20261127T235959Z",
+			targetDate: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "DAILY с UNTIL: день после окончания -> false",
+			startDate:  wedStart,
+			rrule:      "FREQ=DAILY;UNTIL=20261127T235959Z",
+			targetDate: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "DAILY INTERVAL=2 COUNT=3: 3-е повторение (день 4) -> true",
+			startDate:  wedStart,
+			rrule:      "FREQ=DAILY;INTERVAL=2;COUNT=3",
+			targetDate: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "DAILY INTERVAL=2 COUNT=3: 4-е повторение (день 6) -> false",
+			startDate:  wedStart,
+			rrule:      "FREQ=DAILY;INTERVAL=2;COUNT=3",
+			targetDate: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "WEEKLY с UNTIL в формате даты: в день UNTIL -> true",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;BYDAY=MO,FR;UNTIL=20261204",
+			targetDate: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "WEEKLY с UNTIL в формате даты: после UNTIL -> false",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;BYDAY=MO,FR;UNTIL=20261204",
+			targetDate: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			// Старт в среду 25 ноя: #1 Пт 27 ноя, #2 Пн 30 ноя, #3 Пт 4 дек.
+			name:       "WEEKLY BYDAY=MO,FR COUNT=3: 3-е повторение (Пт 4 дек) -> true",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;BYDAY=MO,FR;COUNT=3",
+			targetDate: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "WEEKLY BYDAY=MO,FR COUNT=3: 4-е повторение (Пн 7 дек) -> false",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;BYDAY=MO,FR;COUNT=3",
+			targetDate: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			// Старт в среду 25 ноя с INTERVAL=2: #1 Пт 27 ноя (нед 0), #2 Пн 7 дек (нед 2), #3 Пт 11 дек (нед 2).
+			name:       "WEEKLY INTERVAL=2 BYDAY=MO,FR COUNT=3: 3-е повторение (Пт 11 дек) -> true",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=3",
+			targetDate: time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "WEEKLY INTERVAL=2 BYDAY=MO,FR COUNT=3: 4-е повторение (Пн 21 дек) -> false",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=3",
+			targetDate: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			// Старт в воскресенье 29 ноя: в неделю 0 повторений нет, #1 Пн 30 ноя, #2 Пт 4 дек.
+			name:       "WEEKLY старт в воскресенье BYDAY=MO,FR COUNT=2: #2 (Пт 4 дек) -> true",
+			startDate:  sunStart,
+			rrule:      "FREQ=WEEKLY;BYDAY=MO,FR;COUNT=2",
+			targetDate: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "WEEKLY старт в воскресенье BYDAY=MO,FR COUNT=2: #3 (Пн 7 дек) -> false",
+			startDate:  sunStart,
+			rrule:      "FREQ=WEEKLY;BYDAY=MO,FR;COUNT=2",
+			targetDate: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "WEEKLY без BYDAY COUNT=2: 2-е повторение (через 1 неделю) -> true",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;COUNT=2",
+			targetDate: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "WEEKLY без BYDAY COUNT=2: 3-е повторение (через 2 недели) -> false",
+			startDate:  wedStart,
+			rrule:      "FREQ=WEEKLY;COUNT=2",
+			targetDate: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			habit := Habit{
+				Title:     "Тест UNTIL/COUNT",
+				RRule:     tc.rrule,
+				StartDate: tc.startDate,
+			}
+
+			gotDue, err := habit.IsDue(tc.targetDate)
+			if err != nil {
+				t.Fatalf("не ожидали ошибку IsDue: %v", err)
+			}
+			if gotDue != tc.wantDue {
+				t.Errorf("IsDue(%s) = %v, ожидали %v", tc.targetDate.Format("2006-01-02"), gotDue, tc.wantDue)
+			}
+		})
+	}
+}
+
+func TestIsDue_MonthlyAndYearly(t *testing.T) {
+	tests := []struct {
+		name       string
+		startDate  time.Time
+		rrule      string
+		targetDate time.Time
+		wantDue    bool
+	}{
+		// --- MONTHLY ---
+		{
+			name:       "MONTHLY: старт 15 ноя -> 15 дек (true)",
+			startDate:  time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY",
+			targetDate: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "MONTHLY: старт 15 ноя -> 16 дек (false)",
+			startDate:  time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY",
+			targetDate: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			// Полгода (ТО / плановый осмотр): старт 10 авг 2026 -> 10 фев 2027 -> 10 авг 2027.
+			name:       "MONTHLY INTERVAL=6 (ТО): через 6 месяцев с переходом года -> true",
+			startDate:  time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;INTERVAL=6",
+			targetDate: time.Date(2027, 2, 10, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "MONTHLY INTERVAL=6 (ТО): через 3 месяца -> false",
+			startDate:  time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;INTERVAL=6",
+			targetDate: time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "MONTHLY INTERVAL=6 (ТО): через 12 месяцев -> true",
+			startDate:  time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;INTERVAL=6",
+			targetDate: time.Date(2027, 8, 10, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "MONTHLY INTERVAL=6 COUNT=2: 2-е ТО (через 6 мес) -> true",
+			startDate:  time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;INTERVAL=6;COUNT=2",
+			targetDate: time.Date(2027, 2, 10, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "MONTHLY INTERVAL=6 COUNT=2: 3-е ТО (через 12 мес) -> false",
+			startDate:  time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;INTERVAL=6;COUNT=2",
+			targetDate: time.Date(2027, 8, 10, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			// Строго по RFC 5545: в феврале и апреле нет 31-го числа, они пропускаются.
+			name:       "MONTHLY старт 31 янв: 28 фев пропускается -> false",
+			startDate:  time.Date(2026, 1, 31, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;COUNT=3",
+			targetDate: time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "MONTHLY старт 31 янв COUNT=3: 31 мая является 3-м вхождением -> true",
+			startDate:  time.Date(2026, 1, 31, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;COUNT=3",
+			targetDate: time.Date(2026, 5, 31, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "MONTHLY старт 31 янв COUNT=3: 31 июл (4-е вхождение) -> false",
+			startDate:  time.Date(2026, 1, 31, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;COUNT=3",
+			targetDate: time.Date(2026, 7, 31, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "MONTHLY с UNTIL: после границы -> false",
+			startDate:  time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=MONTHLY;UNTIL=20260315",
+			targetDate: time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+
+		// --- YEARLY ---
+		{
+			name:       "YEARLY: ровно через год -> true",
+			startDate:  time.Date(2026, 5, 20, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY",
+			targetDate: time.Date(2027, 5, 20, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "YEARLY: другой день того же месяца -> false",
+			startDate:  time.Date(2026, 5, 20, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY",
+			targetDate: time.Date(2027, 5, 21, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "YEARLY INTERVAL=2: год 1 пропускается -> false",
+			startDate:  time.Date(2026, 5, 20, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY;INTERVAL=2",
+			targetDate: time.Date(2027, 5, 20, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "YEARLY INTERVAL=2: год 2 -> true",
+			startDate:  time.Date(2026, 5, 20, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY;INTERVAL=2",
+			targetDate: time.Date(2028, 5, 20, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "YEARLY високосный 29 фев COUNT=2: 2025 пропускается -> false",
+			startDate:  time.Date(2024, 2, 29, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY;COUNT=2",
+			targetDate: time.Date(2025, 2, 28, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+		{
+			name:       "YEARLY високосный 29 фев COUNT=2: 2028 (2-е вхождение) -> true",
+			startDate:  time.Date(2024, 2, 29, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY;COUNT=2",
+			targetDate: time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+			wantDue:    true,
+		},
+		{
+			name:       "YEARLY високосный 29 фев COUNT=2: 2032 (3-е вхождение) -> false",
+			startDate:  time.Date(2024, 2, 29, 9, 0, 0, 0, time.UTC),
+			rrule:      "FREQ=YEARLY;COUNT=2",
+			targetDate: time.Date(2032, 2, 29, 0, 0, 0, 0, time.UTC),
+			wantDue:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			habit := Habit{
+				Title:     "Тест MONTHLY/YEARLY",
+				RRule:     tc.rrule,
+				StartDate: tc.startDate,
+			}
+
+			gotDue, err := habit.IsDue(tc.targetDate)
+			if err != nil {
+				t.Fatalf("не ожидали ошибку IsDue: %v", err)
+			}
+			if gotDue != tc.wantDue {
+				t.Errorf("IsDue(%s) = %v, ожидали %v", tc.targetDate.Format("2006-01-02"), gotDue, tc.wantDue)
 			}
 		})
 	}
